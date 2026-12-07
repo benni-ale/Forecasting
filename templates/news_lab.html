@@ -1,0 +1,115 @@
+{% extends "base.html" %}
+
+{% block title %}News Lab - DollarPunk{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-2">
+    <h2 class="mb-0"><i class="bi bi-flask"></i> News Lab</h2>
+    <a href="{{ url_for('index') }}" class="btn btn-sm btn-outline-light"><i class="bi bi-arrow-left"></i> Admin</a>
+</div>
+
+<p class="text-muted small">
+    Prova i feed RSS di <code>english_news_collector.py</code>: scegli ticker e feed e guarda cosa torna.
+    Di default non salva niente. Il job orario si lancia dall'Heroku Scheduler:
+    <code>python english_news_collector.py</code>
+</p>
+
+<form method="post" class="card card-body mb-4">
+    <div class="row g-3">
+        <div class="col-md-6">
+            <label class="form-label" for="tickers">Ticker Yahoo (max {{ max_tickers }}, separati da virgola o spazio)</label>
+            <input type="text" class="form-control" id="tickers" name="tickers" value="{{ form.tickers }}">
+            <div class="form-check mt-2">
+                <input class="form-check-input" type="checkbox" id="yahoo" name="yahoo" value="1" {% if form.yahoo %}checked{% endif %}>
+                <label class="form-check-label" for="yahoo">Interroga Yahoo per questi ticker</label>
+            </div>
+        </div>
+        <div class="col-md-6">
+            <label class="form-label">Feed generali</label>
+            <div class="d-flex flex-wrap gap-3">
+                {% for key in feed_choices %}
+                <div class="form-check">
+                    <input class="form-check-input" type="checkbox" id="feed_{{ key }}" name="feeds" value="{{ key }}" {% if key in form.feeds %}checked{% endif %}>
+                    <label class="form-check-label small" for="feed_{{ key }}">{{ key }}</label>
+                </div>
+                {% endfor %}
+            </div>
+        </div>
+    </div>
+    <div class="d-flex align-items-center gap-3 mt-3">
+        <button type="submit" class="btn btn-primary"><i class="bi bi-search"></i> Prova</button>
+        <div class="form-check mb-0">
+            <input class="form-check-input" type="checkbox" id="save" name="save" value="1" {% if form.save %}checked{% endif %}>
+            <label class="form-check-label" for="save">Salva i risultati in <code>articles_unscored</code></label>
+        </div>
+    </div>
+</form>
+
+{% if result %}
+    {% for w in result.warnings %}
+    <div class="alert alert-warning py-2">{{ w }}</div>
+    {% endfor %}
+    {% if result.saved %}
+    <div class="alert alert-success py-2">
+        Salvati {{ result.saved.inserted }} nuovi articoli in <code>articles_unscored</code>
+        ({{ result.saved.skipped }} già presenti in <code>articles_unscored</code> o <code>articles</code>).
+    </div>
+    {% endif %}
+
+    <h5>Feed</h5>
+    <div class="table-responsive mb-4">
+        <table class="table table-sm table-dark table-striped align-middle">
+            <thead><tr><th>feed</th><th class="text-end">richieste</th><th class="text-end">errori</th><th class="text-end">articoli</th><th class="text-end">lungh. media descr.</th><th class="text-end">descr. vuote</th><th>errore</th></tr></thead>
+            <tbody>
+            {% for r in result.feed_rows %}
+                <tr>
+                    <td>{{ r.feed }}</td><td class="text-end">{{ r.requests }}</td><td class="text-end">{{ r.errors }}</td>
+                    <td class="text-end">{{ r.n_items }}</td><td class="text-end">{{ r.avg_len }}</td><td class="text-end">{{ r.empty }}</td>
+                    <td class="small text-muted">{{ r.error }}</td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    {% if result.per_ticker %}
+    <h5>Ticker Yahoo</h5>
+    <p class="text-muted small">"Ricontrollo" = ogni quante ore il collector interrogherebbe questo ticker, in base a quante notizie escono.</p>
+    <div class="table-responsive mb-4">
+        <table class="table table-sm table-dark table-striped align-middle w-auto">
+            <thead><tr><th>ticker</th><th class="text-end">notizie</th><th class="text-end">ricontrollo</th></tr></thead>
+            <tbody>
+            {% for t in result.per_ticker %}
+                <tr>
+                    <td>{{ t.ticker }}</td>
+                    <td class="text-end">{% if t.error %}<span class="text-danger">errore</span>{% else %}{{ t.n_items }}{% endif %}</td>
+                    <td class="text-end">{{ '%.1f' % t.hours }} h</td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+
+    <h5>Articoli <small class="text-muted">{{ result.articles|length }} unici su {{ result.raw_count }} trovati</small></h5>
+    <div class="table-responsive">
+        <table class="table table-sm table-dark table-striped">
+            <thead><tr><th>data (UTC)</th><th>fonte</th><th>ticker</th><th>titolo e descrizione</th></tr></thead>
+            <tbody>
+            {% for a in result.articles %}
+                <tr>
+                    <td class="text-nowrap small">{{ a.when }}</td>
+                    <td class="small">{{ a.source }}<br><span class="text-muted">{{ a._feed }}</span></td>
+                    <td class="small">{{ a.tickers|join(', ') }}</td>
+                    <td>
+                        <a href="{{ a.url }}" target="_blank" rel="noopener noreferrer">{{ a.title }}</a>
+                        {% if a.title_only %}<span class="badge bg-secondary ms-1">solo titolo</span>{% endif %}
+                        {% if a.summary %}<div class="small text-muted">{{ a.summary }} <span class="text-secondary">({{ a.summary|length }} car.)</span></div>{% endif %}
+                    </td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+{% endif %}
+{% endblock %}

@@ -2540,6 +2540,85 @@ def job_executions_page():
     )
 
 
+NEWS_LAB_MAX_TICKERS = 15  # keeps one request well under Heroku's 30 s router timeout
+
+
+@app.route('/news-lab', methods=['GET', 'POST'])
+def news_lab():
+    """Admin page: try the English RSS feeds on chosen tickers and see what comes back.
+
+    Read-only by default; with "save" ticked the results go to articles_unscored
+    exactly as english_news_collector.py would store them.
+    """
+    import re as _re
+    import english_news_collector as enc
+
+    feed_choices = list(enc.DEFAULT_FEEDS)
+    form = {'tickers': 'AAPL, NVDA, CATO', 'feeds': [], 'yahoo': True, 'save': False}
+    result = None
+
+    if request.method == 'POST':
+        tickers = [t.strip().upper() for t in _re.split(r'[,\s]+', request.form.get('tickers', '')) if t.strip()]
+        form = {
+            'tickers': ', '.join(tickers),
+            'feeds': [k for k in request.form.getlist('feeds') if k in enc.DEFAULT_FEEDS],
+            'yahoo': bool(request.form.get('yahoo')),
+            'save': bool(request.form.get('save')),
+        }
+        warnings = []
+        if len(tickers) > NEWS_LAB_MAX_TICKERS:
+            warnings.append(f'Max {NEWS_LAB_MAX_TICKERS} ticker per prova: uso solo i primi {NEWS_LAB_MAX_TICKERS}.')
+            tickers = tickers[:NEWS_LAB_MAX_TICKERS]
+
+        session_http = requests.Session()
+        session_http.headers.update(enc.HEADERS)
+        now = datetime.utcnow()
+        raw, per_feed = enc.fetch_static(session_http, form['feeds'])
+        per_ticker = []
+        if form['yahoo'] and tickers:
+            arts, stats, updates = enc.fetch_yahoo(session_http, tickers, {}, now, delay=0.2)
+            raw += arts
+            per_feed['yahoo'] = stats
+            for ticker, _next, _polled, items, hours, errors in updates:
+                per_ticker.append({'ticker': ticker, 'n_items': items, 'hours': hours, 'error': bool(errors)})
+
+        articles = enc._dedup(raw)
+        articles.sort(key=lambda a: a['time_published'] or '', reverse=True)
+
+        feed_rows = []
+        for key, s in per_feed.items():
+            lens = [len(a['summary']) for a in raw if a['_feed'] == key]
+            feed_rows.append({
+                'feed': key, 'requests': s['requests'], 'errors': s['errors'], 'n_items': s['items'],
+                'avg_len': round(sum(lens) / len(lens)) if lens else 0,
+                'empty': sum(1 for l in lens if l == 0), 'error': s['error'],
+            })
+
+        saved = None
+        if form['save'] and articles:
+            try:
+                db_manager = get_db_manager()
+                with db_manager:
+                    saved, _ = enc.save_unscored(db_manager.conn, articles)
+            except Exception as e:
+                logger.error("News lab save failed: %s", e, exc_info=True)
+                warnings.append(f'Salvataggio fallito: {e}')
+
+        for a in articles:
+            tp = a['time_published']
+            a['when'] = f"{tp[0:4]}-{tp[4:6]}-{tp[6:8]} {tp[9:11]}:{tp[11:13]}" if tp else ''
+            a['tickers'] = [t['topic'].split(':', 1)[1] for t in a['topics'] if t['topic'].startswith('candidate_ticker:')]
+            a['title_only'] = any(t['topic'] == 'rss_title_only' for t in a['topics'])
+
+        result = {
+            'articles': articles, 'raw_count': len(raw), 'feed_rows': feed_rows,
+            'per_ticker': per_ticker, 'saved': saved, 'warnings': warnings,
+        }
+
+    return render_template('news_lab.html', form=form, feed_choices=feed_choices,
+                           max_tickers=NEWS_LAB_MAX_TICKERS, result=result)
+
+
 @app.route('/portfolio')
 def portfolio():
     """Portfolio monitoring page."""

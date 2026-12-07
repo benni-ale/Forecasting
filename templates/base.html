@@ -234,6 +234,9 @@
                     <li class="nav-item">
                         <a class="nav-link" href="/sql-query">SQL Query</a>
                     </li>
+                    <li class="nav-item">
+                        <a class="nav-link {% if request.path == '/news-lab' %}active{% endif %}" href="/news-lab">News Lab</a>
+                    </li>
                     {% endif %}
                     {% if auth_enabled %}
                         {% if is_admin %}
