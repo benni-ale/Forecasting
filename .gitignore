@@ -47,3 +47,6 @@ Thumbs.db
 archive.duckdb
 archive.duckdb.wal
 
+# ML: scorer fine-tuning workspace (code, datasets, models) stays local, never pushed
+ml/
+

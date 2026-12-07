@@ -26,6 +26,26 @@ CREATE INDEX IF NOT EXISTS idx_articles_url ON articles(url);
 -- Create index on time_published for time-based queries
 CREATE INDEX IF NOT EXISTS idx_articles_time_published ON articles(time_published);
 
+-- Sala d'attesa: notizie RSS raccolte ma non ancora valutate dallo scorer locale.
+-- Stesse colonne di articles; lo scorer le valuta e le inserisce in articles.
+CREATE TABLE IF NOT EXISTS articles_unscored (
+    id SERIAL PRIMARY KEY,
+    url TEXT UNIQUE NOT NULL,
+    title TEXT NOT NULL,
+    source TEXT,
+    time_published TIMESTAMP,
+    summary TEXT,
+    overall_sentiment_score NUMERIC(5, 4),
+    overall_sentiment_label TEXT,
+    ticker_sentiment JSONB,
+    topics JSONB,
+    banner_image TEXT,
+    source_domain TEXT,
+    provider TEXT,  -- 'rss_en', ...
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_articles_unscored_time_published ON articles_unscored(time_published);
+
 -- Create index on overall_sentiment_label for sentiment filtering
 CREATE INDEX IF NOT EXISTS idx_articles_sentiment_label ON articles(overall_sentiment_label);
 
@@ -330,3 +350,14 @@ CREATE INDEX IF NOT EXISTS idx_ticker_decayed_ticker ON ticker_decayed_sentiment
 CREATE INDEX IF NOT EXISTS idx_ticker_decayed_date ON ticker_decayed_sentiment(date);
 CREATE INDEX IF NOT EXISTS idx_ticker_decayed_ticker_date ON ticker_decayed_sentiment(ticker, date);
 
+
+-- Pianificazione adattiva dei feed Yahoo per ticker (english_news_collector.py):
+-- per ogni ticker, quando ricontrollarlo in base a quante notizie escono.
+CREATE TABLE IF NOT EXISTS rss_ticker_schedule (
+    ticker TEXT PRIMARY KEY,
+    next_poll_at TIMESTAMP NOT NULL,
+    last_polled_at TIMESTAMP,
+    last_items INTEGER,
+    interval_hours DOUBLE PRECISION,
+    consecutive_errors INTEGER DEFAULT 0
+);
