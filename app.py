@@ -2543,6 +2543,35 @@ def job_executions_page():
 NEWS_LAB_MAX_TICKERS = 15  # keeps one request well under Heroku's 30 s router timeout
 
 
+def _news_lab_random_tickers(n, exclude_hours, only_with_data):
+    """N random tickers from companies, skipping those polled in the last exclude_hours.
+
+    "Polled" = last_polled_at in rss_ticker_schedule (hourly job, or News Lab with save).
+    """
+    db_manager = get_db_manager(readonly=True)
+    with db_manager:
+        cur = db_manager.conn.cursor()
+        try:
+            cur.execute("SELECT to_regclass('rss_ticker_schedule') IS NOT NULL")
+            has_schedule = cur.fetchone()[0]
+            where = ["c.ticker IS NOT NULL", "c.ticker <> ''"]
+            if only_with_data:
+                where.append("COALESCE(c.market_cap, 0) > 0")
+            join, params = "", []
+            if has_schedule and exclude_hours > 0:
+                join = "LEFT JOIN rss_ticker_schedule s ON s.ticker = c.ticker"
+                where.append("(s.last_polled_at IS NULL OR s.last_polled_at < "
+                             "(now() AT TIME ZONE 'UTC') - make_interval(hours => %s))")
+                params.append(exclude_hours)
+            cur.execute(
+                f"SELECT c.ticker FROM companies c {join} WHERE {' AND '.join(where)} ORDER BY random() LIMIT %s",
+                params + [n],
+            )
+            return [r[0].strip().upper() for r in cur.fetchall()]
+        finally:
+            cur.close()
+
+
 @app.route('/news-lab', methods=['GET', 'POST'])
 def news_lab():
     """Admin page: try the English RSS feeds on chosen tickers and see what comes back.
@@ -2553,8 +2582,15 @@ def news_lab():
     import re as _re
     import english_news_collector as enc
 
+    def _int(name, default, lo, hi):
+        try:
+            return min(max(int(request.form.get(name, default)), lo), hi)
+        except (TypeError, ValueError):
+            return default
+
     feed_choices = list(enc.DEFAULT_FEEDS)
-    form = {'tickers': 'AAPL, NVDA, CATO', 'feeds': [], 'yahoo': True, 'save': False}
+    form = {'tickers': 'AAPL, NVDA, CATO', 'feeds': [], 'yahoo': True, 'save': False,
+            'n_random': 10, 'exclude_hours': 24, 'only_with_data': True}
     result = None
 
     if request.method == 'POST':
@@ -2564,8 +2600,22 @@ def news_lab():
             'feeds': [k for k in request.form.getlist('feeds') if k in enc.DEFAULT_FEEDS],
             'yahoo': bool(request.form.get('yahoo')),
             'save': bool(request.form.get('save')),
+            'n_random': _int('n_random', 10, 1, NEWS_LAB_MAX_TICKERS),
+            'exclude_hours': _int('exclude_hours', 24, 0, 24 * 30),
+            'only_with_data': bool(request.form.get('only_with_data')),
         }
         warnings = []
+        if request.form.get('action') == 'random':
+            try:
+                tickers = _news_lab_random_tickers(form['n_random'], form['exclude_hours'], form['only_with_data'])
+                form['tickers'] = ', '.join(tickers)
+                form['yahoo'] = True
+                if not tickers:
+                    warnings.append('Nessun ticker disponibile con questi filtri.')
+            except Exception as e:
+                logger.error("News lab random tickers failed: %s", e, exc_info=True)
+                warnings.append(f'Estrazione casuale fallita: {e}')
+                tickers = []
         if len(tickers) > NEWS_LAB_MAX_TICKERS:
             warnings.append(f'Max {NEWS_LAB_MAX_TICKERS} ticker per prova: uso solo i primi {NEWS_LAB_MAX_TICKERS}.')
             tickers = tickers[:NEWS_LAB_MAX_TICKERS]
@@ -2574,7 +2624,7 @@ def news_lab():
         session_http.headers.update(enc.HEADERS)
         now = datetime.utcnow()
         raw, per_feed = enc.fetch_static(session_http, form['feeds'])
-        per_ticker = []
+        per_ticker, updates = [], []
         if form['yahoo'] and tickers:
             arts, stats, updates = enc.fetch_yahoo(session_http, tickers, {}, now, delay=0.2)
             raw += arts
@@ -2600,6 +2650,13 @@ def news_lab():
                 db_manager = get_db_manager()
                 with db_manager:
                     saved, _ = enc.save_unscored(db_manager.conn, articles)
+                    if updates:
+                        # Conta come un giro del collector: questi ticker non vengono
+                        # ricontrollati prima del loro intervallo.
+                        store = enc.Store(db_manager.conn)
+                        enc.load_schedule(store)
+                        store.executemany(enc.SCHEDULE_UPSERT, updates)
+                        store.commit()
             except Exception as e:
                 logger.error("News lab save failed: %s", e, exc_info=True)
                 warnings.append(f'Salvataggio fallito: {e}')

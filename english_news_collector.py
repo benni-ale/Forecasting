@@ -22,7 +22,8 @@ schedule (table rss_ticker_schedule). Yahoo keeps ~20 headlines per ticker, so
 after each poll the next one is planned before the feed can roll over:
     interval = 0.5 * 20 / (headlines per hour)   clamped to [1h, 72h]
 A busy large cap is re-polled every few hours, a quiet small cap every 3 days.
-Each run polls the most overdue tickers, up to --max-ticker-requests.
+Each run polls the most overdue tickers (never-polled ones in random order),
+up to --max-ticker-requests.
 
 Usage:
     python english_news_collector.py                     # Postgres (DATABASE_URL)
@@ -39,6 +40,7 @@ import html
 import json
 import logging
 import os
+import random
 import re
 import time
 import xml.etree.ElementTree as ET
@@ -327,13 +329,17 @@ def load_schedule(store):
     return {t: (n, e or 0) for t, n, e in rows}
 
 
-def pick_due(companies, schedule, now, budget):
-    """Most overdue first; never-polled tickers count as due now, larger caps first."""
+def pick_due(companies, schedule, now, budget, rng=random):
+    """Most overdue first; ties (e.g. never-polled tickers, due "now") in random order.
+
+    Random ties spread the first full pass over all company sizes instead of
+    doing every large cap first and reaching small caps only a day later.
+    """
     due = []
-    for ticker, mcap in dict(companies).items():
+    for ticker in dict(companies):
         next_poll = schedule.get(ticker, (now, 0))[0]
         if next_poll <= now:
-            due.append((next_poll, -mcap, ticker))
+            due.append((next_poll, rng.random(), ticker))
     due.sort()
     return [t for _, _, t in due[:budget]], len(due)
 
