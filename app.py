@@ -3161,6 +3161,7 @@ def view_articles():
     search_query = request.args.get('search', '')
     provider_filter = request.args.get('provider', '')
     scope_filter = request.args.get('scope', '')
+    table_filter = 'unscored' if request.args.get('table') == 'unscored' else ''
 
     logger.info(f"Articles page accessed: page={page}, per_page={per_page}, "
                 f"sentiment={sentiment_filter}, ticker={ticker_filter}, search={search_query}, "
@@ -3171,7 +3172,7 @@ def view_articles():
         with db_manager:
             articles, total, stats = get_articles_paginated(
                 db_manager, page, per_page, sentiment_filter, ticker_filter,
-                search_query, provider_filter, scope_filter
+                search_query, provider_filter, scope_filter, table_filter
             )
         logger.info(f"Loaded {len(articles)} articles (total: {total})")
         
@@ -3186,6 +3187,7 @@ def view_articles():
                              search_query=search_query,
                              provider_filter=provider_filter,
                              scope_filter=scope_filter,
+                             table_filter=table_filter,
                              stats=stats)
     except Exception as e:
         logger.error(f"Error loading articles: {str(e)}", exc_info=True)
@@ -3195,8 +3197,12 @@ def view_articles():
 
 def get_articles_paginated(db_manager, page, per_page, sentiment_filter='',
                            ticker_filter='', search_query='', provider_filter='',
-                           scope_filter=''):
-    """Get paginated articles from database."""
+                           scope_filter='', table_filter=''):
+    """Get paginated articles from database.
+
+    table_filter='unscored' reads articles_unscored (RSS news waiting for the
+    scorer) instead of articles.
+    """
     if not db_manager.conn:
         raise ConnectionError("Database connection not established")
 
@@ -3220,9 +3226,20 @@ def get_articles_paginated(db_manager, page, per_page, sentiment_filter='',
             conditions.append("topics @> %s::jsonb")
             params.append(json.dumps([{"topic": scope_filter}]))
         
+        unscored = table_filter == 'unscored'
+        table = 'articles_unscored' if unscored else 'articles'
+        if unscored:
+            cursor.execute("SELECT to_regclass('articles_unscored') IS NOT NULL")
+            if not cursor.fetchone()[0]:  # collector never ran yet
+                return [], 0, get_statistics_from_db(cursor)
+
         if ticker_filter:
-            conditions.append("ticker_sentiment::text LIKE %s")
-            params.append(f'%{ticker_filter}%')
+            if unscored:  # no ticker_sentiment yet: use the collector's hints
+                conditions.append("topics::text LIKE %s")
+                params.append(f'%candidate_ticker:{ticker_filter.strip().upper()}"%')
+            else:
+                conditions.append("ticker_sentiment::text LIKE %s")
+                params.append(f'%{ticker_filter}%')
         
         if search_query:
             conditions.append("(title ILIKE %s OR summary ILIKE %s OR source ILIKE %s)")
@@ -3231,7 +3248,7 @@ def get_articles_paginated(db_manager, page, per_page, sentiment_filter='',
         where_clause = "WHERE " + " AND ".join(conditions) if conditions else ""
         
         # Get total count
-        count_query = f"SELECT COUNT(*) FROM articles {where_clause}"
+        count_query = f"SELECT COUNT(*) FROM {table} {where_clause}"
         cursor.execute(count_query, params)
         total = cursor.fetchone()[0]
         
@@ -3242,8 +3259,8 @@ def get_articles_paginated(db_manager, page, per_page, sentiment_filter='',
                    overall_sentiment_score, overall_sentiment_label,
                    ticker_sentiment, topics, banner_image, source_domain,
                    COALESCE(provider, 'alpha_vantage') AS provider,
-                   created_at, updated_at
-            FROM articles
+                   created_at, {'NULL::timestamp' if unscored else 'updated_at'} AS updated_at
+            FROM {table}
             {where_clause}
             ORDER BY time_published DESC NULLS LAST, created_at DESC
             LIMIT %s OFFSET %s
