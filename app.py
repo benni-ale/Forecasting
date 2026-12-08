@@ -4752,6 +4752,78 @@ def get_view_definition(view_name):
         return jsonify({'error': str(e)}), 500
 
 
+@app.route('/api/sql-query/table-info/<table_name>')
+def get_table_info(table_name):
+    """Columns, keys, indexes and size of a table for the SQL Query GUI."""
+    import re
+    if not table_name or not re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', table_name):
+        return jsonify({'error': 'Invalid table name'}), 400
+    try:
+        db_manager = get_db_manager()
+        with db_manager:
+            if not db_manager.conn:
+                return jsonify({'error': 'Database connection not established'}), 500
+            cur = db_manager.conn.cursor()
+            try:
+                cur.execute("""
+                    SELECT c.oid, c.reltuples::bigint, pg_size_pretty(pg_total_relation_size(c.oid))
+                    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relname = %s AND c.relkind IN ('r', 'p')
+                """, (table_name,))
+                row = cur.fetchone()
+                if not row:
+                    return jsonify({'error': f'Table "{table_name}" not found'}), 404
+                oid, approx_rows, size = row
+
+                # Single-column PK / UNIQUE flags per column
+                cur.execute("""
+                    SELECT a.attname, con.contype
+                    FROM pg_constraint con
+                    JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = ANY(con.conkey)
+                    WHERE con.conrelid = %s AND con.contype IN ('p', 'u')
+                """, (oid,))
+                flags = {}
+                for col, contype in cur.fetchall():
+                    flags.setdefault(col, set()).add('PK' if contype == 'p' else 'UNIQUE')
+
+                cur.execute("""
+                    SELECT column_name, data_type, is_nullable, column_default
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = %s
+                    ORDER BY ordinal_position
+                """, (table_name,))
+                columns = [{
+                    'name': name, 'type': dtype, 'nullable': nullable == 'YES',
+                    'default': default, 'keys': sorted(flags.get(name, [])),
+                } for name, dtype, nullable, default in cur.fetchall()]
+
+                cur.execute("""
+                    SELECT conname, pg_get_constraintdef(oid)
+                    FROM pg_constraint WHERE conrelid = %s ORDER BY contype, conname
+                """, (oid,))
+                constraints = [{'name': n, 'definition': d} for n, d in cur.fetchall()]
+
+                cur.execute("""
+                    SELECT indexname, indexdef FROM pg_indexes
+                    WHERE schemaname = 'public' AND tablename = %s ORDER BY indexname
+                """, (table_name,))
+                indexes = [{'name': n, 'definition': d} for n, d in cur.fetchall()]
+            finally:
+                cur.close()
+            from table_docs import TABLE_DOCS
+            docs = TABLE_DOCS.get(table_name, {})
+            for c in columns:
+                c['description'] = docs.get('columns', {}).get(c['name'], '')
+            return jsonify({
+                'table': table_name, 'description': docs.get('description', ''),
+                'approx_rows': max(approx_rows, 0), 'size': size,
+                'columns': columns, 'constraints': constraints, 'indexes': indexes,
+            })
+    except Exception as e:
+        logger.error(f"Error fetching table info for {table_name}: {str(e)}", exc_info=True)
+        return jsonify({'error': str(e)}), 500
+
+
 def ensure_companies_table_exists():
     """Ensure the companies table exists in the database."""
     logger.info("Ensuring companies table exists")

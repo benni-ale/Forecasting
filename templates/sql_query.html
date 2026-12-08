@@ -67,7 +67,7 @@
             </div>
             {% if tables %}
                 {% for table in tables %}
-                <div class="catalog-item" onclick="insertTableName('{{ table }}')" title="Click to insert table name">
+                <div class="catalog-item table-item" data-table-name="{{ table }}" title="Colonne, chiavi e indici">
                     <i class="bi bi-table table-icon"></i> {{ table }}
                 </div>
                 {% endfor %}
@@ -89,6 +89,39 @@
             {% else %}
                 <div class="text-muted small">No views found</div>
             {% endif %}
+        </div>
+    </div>
+
+    <!-- Modal: Table info -->
+    <div class="modal fade" id="tableInfoModal" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-xl modal-dialog-scrollable">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title"><i class="bi bi-table table-icon"></i> <span id="tableInfoTitle"></span>
+                        <small class="text-muted ms-2" id="tableInfoMeta"></small></h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body">
+                    <div id="tableInfoLoading" class="text-center py-4"><div class="spinner-border text-primary" role="status"></div></div>
+                    <div id="tableInfoError" class="alert alert-danger" style="display: none;"></div>
+                    <div id="tableInfoBody" style="display: none;">
+                        <p class="mb-2" id="tableInfoDescription"></p>
+                        <p class="small text-muted mb-2">Clic sul nome di una colonna per inserirlo nella query.</p>
+                        <table class="table table-sm table-dark table-striped align-middle">
+                            <thead><tr><th>colonna</th><th>tipo</th><th>chiave</th><th>descrizione</th><th>null</th><th>default</th></tr></thead>
+                            <tbody id="tableInfoColumns"></tbody>
+                        </table>
+                        <h6 class="mt-3">Vincoli</h6>
+                        <ul class="small font-monospace mb-3" id="tableInfoConstraints"></ul>
+                        <h6>Indici</h6>
+                        <ul class="small font-monospace mb-0" id="tableInfoIndexes"></ul>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-outline-secondary" id="tableInfoInsertBtn"><i class="bi bi-code-square"></i> Inserisci nome</button>
+                    <button type="button" class="btn btn-primary" id="tableInfoSelectBtn"><i class="bi bi-play"></i> SELECT * … LIMIT 50</button>
+                </div>
+            </div>
         </div>
     </div>
 
@@ -120,17 +153,9 @@
     </div>
     
     <div class="col-md-9">
-        <div class="card mb-3">
-            <div class="card-header bg-warning text-dark">
-                <h5><i class="bi bi-exclamation-triangle"></i> Warning</h5>
-            </div>
-            <div class="card-body">
-                <p class="mb-0">
-                    <strong>Sola lettura.</strong> Una query per volta, eseguita in una transazione READ ONLY:
-                    INSERT, UPDATE, DELETE, CREATE, DROP e ALTER vengono rifiutati dal database. Query pesanti possono comunque rallentare l'app.
-                </p>
-            </div>
-        </div>
+        <p class="small text-muted mb-2">
+            <i class="bi bi-lock"></i> Sola lettura · una query per volta · clic su una tabella per vederne colonne, chiavi e indici
+        </p>
 
         <div class="card">
             <div class="card-header">
@@ -299,6 +324,78 @@ document.addEventListener('DOMContentLoaded', function() {
             insertTableName(viewName);
             modal.hide();
         }
+    });
+});
+document.addEventListener('DOMContentLoaded', function() {
+    const modal = new bootstrap.Modal(document.getElementById('tableInfoModal'));
+    const $ = function(id) { return document.getElementById(id); };
+    let current = null;
+
+    function li(items, empty) {
+        const ul = document.createDocumentFragment();
+        if (!items.length) { const e = document.createElement('li'); e.className = 'text-muted'; e.textContent = empty; ul.appendChild(e); }
+        items.forEach(function(it) { const e = document.createElement('li'); e.textContent = it.name + ': ' + it.definition; ul.appendChild(e); });
+        return ul;
+    }
+
+    document.querySelectorAll('.table-item').forEach(function(el) {
+        el.addEventListener('click', function() {
+            current = this.getAttribute('data-table-name');
+            $('tableInfoTitle').textContent = current;
+            $('tableInfoMeta').textContent = '';
+            $('tableInfoLoading').style.display = 'block';
+            $('tableInfoBody').style.display = 'none';
+            $('tableInfoError').style.display = 'none';
+            modal.show();
+            fetch('/api/sql-query/table-info/' + encodeURIComponent(current))
+                .then(function(res) { return res.json().then(function(d) { return { ok: res.ok, d: d }; }); })
+                .then(function(r) {
+                    $('tableInfoLoading').style.display = 'none';
+                    if (!r.ok) { $('tableInfoError').textContent = r.d.error || 'Errore'; $('tableInfoError').style.display = 'block'; return; }
+                    const d = r.d;
+                    $('tableInfoMeta').textContent = '~' + d.approx_rows.toLocaleString() + ' righe · ' + d.size;
+                    $('tableInfoDescription').textContent = d.description || '';
+                    const tbody = $('tableInfoColumns'); tbody.innerHTML = '';
+                    d.columns.forEach(function(c) {
+                        const tr = document.createElement('tr');
+                        const cells = [c.name, c.type, c.keys.join(' '), c.description || '', c.nullable ? 'sì' : 'no', c.default || ''];
+                        cells.forEach(function(v, i) {
+                            const td = document.createElement('td');
+                            if (i === 0) {
+                                const a = document.createElement('a'); a.href = '#'; a.textContent = v;
+                                a.addEventListener('click', function(ev) { ev.preventDefault(); insertTableName(v); });
+                                td.appendChild(a);
+                            } else if (i === 2 && v) {
+                                v.split(' ').forEach(function(k) {
+                                    const b = document.createElement('span');
+                                    b.className = 'badge me-1 ' + (k === 'PK' ? 'bg-warning text-dark' : 'bg-info text-dark');
+                                    b.textContent = k; td.appendChild(b);
+                                });
+                            } else {
+                                td.textContent = v; if (i === 3) td.className = 'small'; if (i >= 4) td.className = 'small text-muted';
+                            }
+                            tr.appendChild(td);
+                        });
+                        tbody.appendChild(tr);
+                    });
+                    const cons = $('tableInfoConstraints'); cons.innerHTML = ''; cons.appendChild(li(d.constraints, 'nessuno'));
+                    const idx = $('tableInfoIndexes'); idx.innerHTML = ''; idx.appendChild(li(d.indexes, 'nessuno'));
+                    $('tableInfoBody').style.display = 'block';
+                })
+                .catch(function(err) {
+                    $('tableInfoLoading').style.display = 'none';
+                    $('tableInfoError').textContent = 'Errore: ' + (err.message || 'caricamento fallito');
+                    $('tableInfoError').style.display = 'block';
+                });
+        });
+    });
+
+    $('tableInfoInsertBtn').addEventListener('click', function() { if (current) { insertTableName(current); modal.hide(); } });
+    $('tableInfoSelectBtn').addEventListener('click', function() {
+        if (!current) return;
+        $('sql_query').value = 'SELECT * FROM ' + current + ' LIMIT 50';
+        modal.hide();
+        $('sql_query').closest('form').submit();
     });
 });
 </script>
