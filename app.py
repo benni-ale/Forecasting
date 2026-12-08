@@ -3067,9 +3067,10 @@ def get_portfolio_news(tickers):
         return jsonify({'error': str(e)}), 500
 
 
-@app.route('/article/<int:article_id>')
-def view_article_detail(article_id):
-    """View full details of a single article from database."""
+@app.route('/article/<int:article_id>', defaults={'unscored': False})
+@app.route('/article/unscored/<int:article_id>', defaults={'unscored': True})
+def view_article_detail(article_id, unscored=False):
+    """View full details of a single article (from articles, or articles_unscored)."""
     logger.info(f"Article detail page accessed for ID: {article_id}")
     
     try:
@@ -3079,12 +3080,13 @@ def view_article_detail(article_id):
                 raise ConnectionError("Database connection not established")
             
             cursor = db_manager.conn.cursor()
-            query = """
+            query = f"""
                 SELECT id, url, title, source, time_published, summary,
                        overall_sentiment_score, overall_sentiment_label,
                        ticker_sentiment, topics, banner_image, source_domain,
-                       created_at, updated_at
-                FROM articles
+                       created_at, {'NULL::timestamp' if unscored else 'updated_at'} AS updated_at,
+                       COALESCE(provider, 'alpha_vantage') AS provider
+                FROM {'articles_unscored' if unscored else 'articles'}
                 WHERE id = %s
             """
             cursor.execute(query, (article_id,))
@@ -3143,7 +3145,7 @@ def view_article_detail(article_id):
                         article['topics'] = []
             
             logger.info(f"Loaded article detail: {article.get('title', 'Unknown')[:50]}")
-            return render_template('article_detail.html', article=article)
+            return render_template('article_detail.html', article=article, unscored=unscored)
             
     except Exception as e:
         logger.error(f"Error loading article {article_id}: {str(e)}", exc_info=True)
