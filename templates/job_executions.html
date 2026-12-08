@@ -21,6 +21,8 @@
             <option value="">All jobs</option>
             <option value="coverage_ingestion" {% if job_filter == 'coverage_ingestion' %}selected{% endif %}>coverage_ingestion</option>
             <option value="prune_old_news" {% if job_filter == 'prune_old_news' %}selected{% endif %}>prune_old_news</option>
+            <option value="english_news_collector" {% if job_filter == 'english_news_collector' %}selected{% endif %}>english_news_collector</option>
+            <option value="archive_job" {% if job_filter == 'archive_job' %}selected{% endif %}>archive_job</option>
         </select>
     </div>
     <div class="col-auto">

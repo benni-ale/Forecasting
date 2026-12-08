@@ -2661,6 +2661,29 @@ def news_lab():
                 logger.error("News lab save failed: %s", e, exc_info=True)
                 warnings.append(f'Salvataggio fallito: {e}')
 
+        # Ogni prova compare in Job Executions (job english_news_collector, trigger news_lab).
+        try:
+            from job_logging import finish_execution, start_execution
+            exec_id = start_execution('english_news_collector', 'news_lab',
+                                      extra_metrics={'feeds': form['feeds'], 'tickers': tickers})
+            feed_errors = [k for k, s in per_feed.items() if s['errors']]
+            summary = (f"News Lab: {len(articles)} found, "
+                       + (f"{saved['inserted']} inserted, {saved['skipped']} duplicates skipped"
+                          if saved else "not saved")
+                       + f" | tickers: {', '.join(tickers) or '-'}"
+                       + (f" | feed con errori: {feed_errors}" if feed_errors else ""))
+            finish_execution(
+                exec_id, 'error' if form['save'] and not saved and articles else 'completed',
+                articles_found=len(articles),
+                articles_inserted=saved['inserted'] if saved else 0,
+                articles_skipped=saved['skipped'] if saved else 0,
+                summary_message=summary,
+                extra_metrics={'feeds': form['feeds'], 'tickers': tickers, 'saved': bool(saved),
+                               'feed_errors': feed_errors},
+            )
+        except Exception as e:
+            logger.warning("News lab job logging failed: %s", e)
+
         for a in articles:
             tp = a['time_published']
             a['when'] = f"{tp[0:4]}-{tp[4:6]}-{tp[6:8]} {tp[9:11]}:{tp[11:13]}" if tp else ''
