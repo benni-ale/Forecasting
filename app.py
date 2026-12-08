@@ -4641,8 +4641,12 @@ def sql_query():
         flash('Please enter a SQL query', 'error')
         return render_template('sql_query.html', query=query, tables=tables, views=views)
     
-    # Security: Allow SELECT, CREATE, DROP, ALTER, INSERT, UPDATE, DELETE
-    # Block potentially dangerous operations like DROP DATABASE, etc.
+    # Read-only: one statement per request, run in a READ ONLY transaction, so
+    # Postgres itself rejects INSERT/UPDATE/DELETE/CREATE/DROP/ALTER.
+    query = query.rstrip().rstrip(';').rstrip()
+    if ';' in query:
+        error_msg = "Una sola query per volta (niente ';' in mezzo): la console è in sola lettura."
+        return render_template('sql_query.html', query=query, error=error_msg, tables=tables, views=views)
     query_upper = query.upper().strip()
     blocked_keywords = ['DROP DATABASE', 'DROP SCHEMA', 'TRUNCATE', 'TRUNCATE TABLE']
     
@@ -4659,6 +4663,7 @@ def sql_query():
             if not db_manager.conn:
                 raise ConnectionError("Database connection not established")
             
+            db_manager.conn.set_session(readonly=True)
             cursor = db_manager.conn.cursor()
             
             # Execute query with timeout protection
@@ -4675,10 +4680,9 @@ def sql_query():
                 columns = [desc[0] for desc in cursor.description]
                 results = cursor.fetchall()  # Fetch all results (no limit)
             else:
-                # DDL/DML query (CREATE, INSERT, UPDATE, DELETE, etc.)
-                db_manager.conn.commit()
-                rows_affected = cursor.rowcount if cursor.rowcount >= 0 else 0
-                flash(f'Query executed successfully. Rows affected: {rows_affected}', 'success')
+                # Statement without results (e.g. SET/SHOW-like): nothing to commit.
+                db_manager.conn.rollback()
+                flash('Query executed (read-only, nothing written).', 'success')
             
             cursor.close()
             

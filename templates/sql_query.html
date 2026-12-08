@@ -126,8 +126,8 @@
             </div>
             <div class="card-body">
                 <p class="mb-0">
-                    <strong>Use with caution!</strong> This interface allows you to execute SQL queries directly on the database.
-                    DDL operations (CREATE, DROP, ALTER) are now allowed. Be careful with queries that might impact data integrity or performance.
+                    <strong>Sola lettura.</strong> Una query per volta, eseguita in una transazione READ ONLY:
+                    INSERT, UPDATE, DELETE, CREATE, DROP e ALTER vengono rifiutati dal database. Query pesanti possono comunque rallentare l'app.
                 </p>
             </div>
         </div>
@@ -143,7 +143,7 @@
                         <textarea class="form-control font-monospace query-editor" id="sql_query" name="sql_query" rows="12" 
                                   placeholder="SELECT * FROM articles LIMIT 10;">{{ query if query else '' }}</textarea>
                         <small class="form-text text-muted">
-                            DDL/DML queries: Will execute and commit changes. Large result sets may take time to load.
+                            Solo lettura (SELECT). Risultati molto grandi possono richiedere tempo.
                         </small>
                     </div>
                     <div class="d-flex gap-2">
