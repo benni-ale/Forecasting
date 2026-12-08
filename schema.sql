@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS articles_unscored (
     banner_image TEXT,
     source_domain TEXT,
     provider TEXT,  -- 'rss_en', ...
+    full_text TEXT,  -- testo completo dalla pagina (trafilatura), max 20.000 caratteri
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_articles_unscored_time_published ON articles_unscored(time_published);

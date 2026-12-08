@@ -1271,17 +1271,23 @@ def prune_old_news_route():
                     (days,),
                 )
                 deleted = cursor.rowcount
+                from prune_old_news import prune_unscored
+                unscored_days = int(os.getenv('UNSCORED_RETENTION_DAYS', '30'))
+                deleted_unscored = prune_unscored(cursor, unscored_days)
                 db_manager.conn.commit()
             finally:
                 cursor.close()
         finish_execution(
             exec_id,
             'completed',
-            summary_message=f'Deleted {deleted} articles older than {days} days',
-            extra_metrics={'retention_days': days, 'articles_deleted': deleted},
+            summary_message=(f'Deleted {deleted} articles older than {days} days, '
+                             f'{deleted_unscored} unscored older than {unscored_days} days'),
+            extra_metrics={'retention_days': days, 'articles_deleted': deleted,
+                           'unscored_retention_days': unscored_days, 'unscored_deleted': deleted_unscored},
         )
         logger.info("Manual prune: deleted %s articles older than %s days", deleted, days)
-        flash(f'Deleted {deleted} articles older than {days} days.', 'success')
+        flash(f'Deleted {deleted} articles older than {days} days, '
+              f'{deleted_unscored} unscored older than {unscored_days} days.', 'success')
     except Exception as e:
         finish_execution(
             exec_id,
@@ -3089,7 +3095,8 @@ def view_article_detail(article_id, unscored=False):
                        overall_sentiment_score, overall_sentiment_label,
                        ticker_sentiment, topics, banner_image, source_domain,
                        created_at, {'NULL::timestamp' if unscored else 'updated_at'} AS updated_at,
-                       COALESCE(provider, 'alpha_vantage') AS provider
+                       COALESCE(provider, 'alpha_vantage') AS provider,
+                       {'full_text' if unscored and _has_full_text(cursor) else 'NULL::text'} AS full_text
                 FROM {'articles_unscored' if unscored else 'articles'}
                 WHERE id = %s
             """
@@ -3168,6 +3175,8 @@ def view_articles():
     provider_filter = request.args.get('provider', '')
     scope_filter = request.args.get('scope', '')
     table_filter = 'unscored' if request.args.get('table') == 'unscored' else ''
+    min_chars = request.args.get('min_chars', type=int)
+    max_chars = request.args.get('max_chars', type=int)
 
     logger.info(f"Articles page accessed: page={page}, per_page={per_page}, "
                 f"sentiment={sentiment_filter}, ticker={ticker_filter}, search={search_query}, "
@@ -3178,7 +3187,8 @@ def view_articles():
         with db_manager:
             articles, total, stats = get_articles_paginated(
                 db_manager, page, per_page, sentiment_filter, ticker_filter,
-                search_query, provider_filter, scope_filter, table_filter
+                search_query, provider_filter, scope_filter, table_filter,
+                min_chars, max_chars
             )
         logger.info(f"Loaded {len(articles)} articles (total: {total})")
         
@@ -3194,6 +3204,8 @@ def view_articles():
                              provider_filter=provider_filter,
                              scope_filter=scope_filter,
                              table_filter=table_filter,
+                             min_chars=min_chars,
+                             max_chars=max_chars,
                              stats=stats)
     except Exception as e:
         logger.error(f"Error loading articles: {str(e)}", exc_info=True)
@@ -3201,9 +3213,18 @@ def view_articles():
         return redirect(url_for('index'))
 
 
+def _has_full_text(cursor):
+    """articles_unscored.full_text exists (added by english_news_collector.py)."""
+    cursor.execute(
+        "SELECT 1 FROM information_schema.columns "
+        "WHERE table_name = 'articles_unscored' AND column_name = 'full_text'"
+    )
+    return cursor.fetchone() is not None
+
+
 def get_articles_paginated(db_manager, page, per_page, sentiment_filter='',
                            ticker_filter='', search_query='', provider_filter='',
-                           scope_filter='', table_filter=''):
+                           scope_filter='', table_filter='', min_chars=None, max_chars=None):
     """Get paginated articles from database.
 
     table_filter='unscored' reads articles_unscored (RSS news waiting for the
@@ -3239,6 +3260,17 @@ def get_articles_paginated(db_manager, page, per_page, sentiment_filter='',
             if not cursor.fetchone()[0]:  # collector never ran yet
                 return [], 0, get_statistics_from_db(cursor)
 
+        # Text length: full article text when available (unscored), else the summary.
+        has_ft = unscored and _has_full_text(cursor)
+        text_len = ("length(COALESCE(full_text, summary, ''))" if has_ft
+                    else "length(COALESCE(summary, ''))")
+        if min_chars is not None:
+            conditions.append(f"{text_len} >= %s")
+            params.append(min_chars)
+        if max_chars is not None:
+            conditions.append(f"{text_len} <= %s")
+            params.append(max_chars)
+
         if ticker_filter:
             if unscored:  # no ticker_sentiment yet: use the collector's hints
                 conditions.append("topics::text LIKE %s")
@@ -3265,7 +3297,9 @@ def get_articles_paginated(db_manager, page, per_page, sentiment_filter='',
                    overall_sentiment_score, overall_sentiment_label,
                    ticker_sentiment, topics, banner_image, source_domain,
                    COALESCE(provider, 'alpha_vantage') AS provider,
-                   created_at, {'NULL::timestamp' if unscored else 'updated_at'} AS updated_at
+                   created_at, {'NULL::timestamp' if unscored else 'updated_at'} AS updated_at,
+                   {text_len} AS text_len,
+                   {"full_text IS NOT NULL" if has_ft else "false"} AS has_full_text
             FROM {table}
             {where_clause}
             ORDER BY time_published DESC NULLS LAST, created_at DESC

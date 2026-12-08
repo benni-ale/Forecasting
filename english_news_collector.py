@@ -229,6 +229,7 @@ def parse_feed(source_name, content, feed_key, title_only=False, query_ticker=No
             "banner_image": _banner(item),
             "source_domain": domain,
             "provider": PROVIDER,
+            "full_text": None,  # testo completo dalla pagina (enrich_articles)
             "_feed": feed_key,
         })
     return articles
@@ -427,8 +428,10 @@ CREATE TABLE IF NOT EXISTS articles_unscored (
     banner_image TEXT,
     source_domain TEXT,
     provider TEXT,
+    full_text TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+ALTER TABLE articles_unscored ADD COLUMN IF NOT EXISTS full_text TEXT;
 CREATE INDEX IF NOT EXISTS idx_articles_unscored_time_published ON articles_unscored(time_published);
 """
 
@@ -445,14 +448,14 @@ def save_unscored(conn, articles):
                 INSERT INTO articles_unscored (
                     url, title, source, time_published, summary,
                     overall_sentiment_score, overall_sentiment_label,
-                    ticker_sentiment, topics, banner_image, source_domain, provider)
-                SELECT %s, %s, %s, %s, %s, NULL, '', %s, %s, %s, %s, %s
+                    ticker_sentiment, topics, banner_image, source_domain, provider, full_text)
+                SELECT %s, %s, %s, %s, %s, NULL, '', %s, %s, %s, %s, %s, %s
                 WHERE NOT EXISTS (SELECT 1 FROM articles WHERE url = %s)
                 ON CONFLICT (url) DO NOTHING
                 """,
                 (a["url"], a["title"], a["source"], tp, a["summary"],
                  json.dumps(a["ticker_sentiment"]), json.dumps(a["topics"]),
-                 a["banner_image"], a["source_domain"], a["provider"], a["url"]),
+                 a["banner_image"], a["source_domain"], a["provider"], a.get("full_text"), a["url"]),
             )
             if cur.rowcount:
                 inserted += 1
@@ -473,6 +476,7 @@ def save_local(con, articles, per_feed, now):
             summary VARCHAR, overall_sentiment_score DECIMAL(5,4), overall_sentiment_label VARCHAR,
             ticker_sentiment JSON, topics JSON, banner_image VARCHAR, source_domain VARCHAR,
             provider VARCHAR, feed VARCHAR, fetched_at TIMESTAMP)""")
+    con.execute("ALTER TABLE articles_unscored ADD COLUMN IF NOT EXISTS full_text VARCHAR")
     con.execute("""
         CREATE TABLE IF NOT EXISTS runs (
             run_at TIMESTAMP, feed VARCHAR, requests INT, errors INT, items INT, new_items INT, error VARCHAR)""")
@@ -480,10 +484,13 @@ def save_local(con, articles, per_feed, now):
     new = [a for a in articles if a["url"] not in existing]
     if new:
         con.executemany(
-            "INSERT INTO articles_unscored VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO articles_unscored (url, title, source, time_published, summary, overall_sentiment_score, "
+            "overall_sentiment_label, ticker_sentiment, topics, banner_image, source_domain, provider, feed, "
+            "fetched_at, full_text) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [(a["url"], a["title"], a["source"], a["time_published"], a["summary"],
               a["overall_sentiment_score"], a["overall_sentiment_label"], json.dumps(a["ticker_sentiment"]),
-              json.dumps(a["topics"]), a["banner_image"], a["source_domain"], a["provider"], a["_feed"], now)
+              json.dumps(a["topics"]), a["banner_image"], a["source_domain"], a["provider"], a["_feed"], now,
+              a.get("full_text"))
              for a in new],
         )
     new_by_feed = {}
@@ -543,8 +550,11 @@ class _Robots:
         return rp.can_fetch(ROBOTS_AGENT, url)
 
 
-def page_lead(url):
-    """First ~500 chars of the article text, or None. Reads one page; honest UA."""
+FULL_TEXT_MAX = 20000  # caratteri di testo completo salvati per articolo (limite spazio DB)
+
+
+def page_text(url):
+    """(full article text or None, HTTP status). Reads one page; honest UA."""
     import trafilatura
 
     resp = requests.get(url, headers=HEADERS, timeout=15)
@@ -552,7 +562,11 @@ def page_lead(url):
         return None, resp.status_code
     text = trafilatura.extract(resp.text, url=url, favor_precision=True,
                                include_comments=False, include_tables=False)
-    return (_truncate(_clean(text)) if text else None), resp.status_code
+    if not text:
+        return None, resp.status_code
+    # paragraphs kept, whitespace inside them collapsed
+    paras = [re.sub(r"\s+", " ", p).strip() for p in text.splitlines()]
+    return "\n".join(p for p in paras if p)[:FULL_TEXT_MAX], resp.status_code
 
 
 def enrich_articles(articles, budget=DEFAULT_PAGE_BUDGET, workers=PAGE_WORKERS, delay=PER_DOMAIN_DELAY):
@@ -593,7 +607,8 @@ def enrich_articles(articles, budget=DEFAULT_PAGE_BUDGET, workers=PAGE_WORKERS, 
                 unavailable(a)
                 continue
             try:
-                lead, status = page_lead(a["url"])
+                full, status = page_text(a["url"])
+                lead = _truncate(_clean(full)) if full else None
             except Exception:
                 add("failed")
                 continue
@@ -605,6 +620,7 @@ def enrich_articles(articles, budget=DEFAULT_PAGE_BUDGET, workers=PAGE_WORKERS, 
                 return
             if lead and len(lead) > len(a["summary"]):
                 a["summary"] = lead
+                a["full_text"] = full
                 a["topics"] = [t for t in a["topics"] if t["topic"] != "rss_title_only"]
                 a["topics"].append({"topic": "summary_from_page", "relevance_score": "1.0"})
                 a["_changed"] = True
@@ -646,12 +662,15 @@ def _backfill_rows(store, now, limit):
         tables = {r[0] for r in store.execute("SHOW TABLES").fetchall()}
         if "articles_unscored" not in tables:
             return []
+        store.execute("ALTER TABLE articles_unscored ADD COLUMN IF NOT EXISTS full_text VARCHAR")
         sql = ("SELECT url, summary, topics::VARCHAR FROM articles_unscored WHERE length(summary) < %s "
                "AND fetched_at >= %s AND topics::VARCHAR NOT LIKE '%%summary_from_page%%' "
                "AND topics::VARCHAR NOT LIKE '%%page_unavailable%%' ORDER BY random() LIMIT %s")
     else:
         if not store.execute("SELECT to_regclass('articles_unscored') IS NOT NULL").fetchone()[0]:
             return []
+        store.execute("ALTER TABLE articles_unscored ADD COLUMN IF NOT EXISTS full_text TEXT")
+        store.commit()
         sql = ("SELECT url, summary, topics::text FROM articles_unscored WHERE length(summary) < %s "
                "AND created_at >= %s AND topics::text NOT LIKE '%%summary_from_page%%' "
                "AND topics::text NOT LIKE '%%page_unavailable%%' ORDER BY random() LIMIT %s")
@@ -668,8 +687,8 @@ def enrich_new(store, articles, budget, now):
     old = _backfill_rows(store, now, left)
     back = enrich_articles(old, left) if old else {"enriched": 0, "attempted": 0}
     changed = [a for a in old if a.get("_changed")]
-    store.executemany("UPDATE articles_unscored SET summary = %s, topics = %s WHERE url = %s",
-                      [(a["summary"], json.dumps(a["topics"]), a["url"]) for a in changed])
+    store.executemany("UPDATE articles_unscored SET summary = %s, topics = %s, full_text = %s WHERE url = %s",
+                      [(a["summary"], json.dumps(a["topics"]), a.get("full_text"), a["url"]) for a in changed])
     store.commit()
     info = (f"testo pagine: {stats['enriched']} nuovi arricchiti su {stats['candidates']} con descrizione corta "
             f"({stats['fetched']} scaricate, {stats['robots_blocked']} vietate da robots.txt, "

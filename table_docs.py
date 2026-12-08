@@ -38,14 +38,18 @@ TABLE_DOCS = {
             "title": "Titolo.",
             "source": "Testata. Per Yahoo è l'editore originale (Motley Fool, TheStreet…).",
             "time_published": "Data e ora di pubblicazione (UTC).",
-            "summary": "Descrizione del feed, max 500 caratteri. Vuota per i feed con solo titolo.",
+            "summary": "Descrizione del feed, o le prime ~500 battute del testo se la descrizione era corta "
+                       "(topic summary_from_page). Vuota per i feed con solo titolo non leggibili.",
             "overall_sentiment_score": "Sempre vuoto qui: lo calcola lo scorer.",
             "overall_sentiment_label": "Sempre vuoto qui.",
             "ticker_sentiment": "Sempre [] qui.",
-            "topics": "Indizi per lo scorer: candidate_ticker:<T> (ticker trovati nel feed) e rss_title_only (solo titolo).",
+            "topics": "Indizi: candidate_ticker:<T> (ticker trovati nel feed), rss_title_only (solo titolo), "
+                      "summary_from_page (testo dalla pagina), page_unavailable (pagina non leggibile, non si riprova).",
             "banner_image": "URL dell'immagine, se il feed la fornisce.",
             "source_domain": "Dominio del link.",
             "provider": "rss_en.",
+            "full_text": "Testo completo dell'articolo letto dalla pagina con trafilatura (max 20.000 caratteri). "
+                         "Vuoto se la pagina non è leggibile (robots.txt, 403) o non è servita.",
             "created_at": "Quando è stato raccolto.",
         },
     },

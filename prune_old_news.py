@@ -27,8 +27,25 @@ def _dsn():
     return dsn
 
 
+def prune_unscored(cur, days):
+    """Delete articles_unscored rows collected more than `days` ago (never scored).
+
+    Keeps the 1 GB Postgres plan safe: full_text makes these rows ~4 KB each.
+    Returns the number of deleted rows (0 if the table doesn't exist yet).
+    """
+    cur.execute("SELECT to_regclass('articles_unscored') IS NOT NULL")
+    if not cur.fetchone()[0]:
+        return 0
+    cur.execute(
+        "DELETE FROM articles_unscored WHERE created_at < (now() - make_interval(days => %s))",
+        (days,),
+    )
+    return cur.rowcount
+
+
 def main():
     days = int(os.getenv("RETENTION_DAYS", "30"))
+    unscored_days = int(os.getenv("UNSCORED_RETENTION_DAYS", "30"))
     trigger = os.getenv("JOB_TRIGGER_SOURCE", "scheduler")
     exec_id = start_execution(
         "prune_old_news",
@@ -48,8 +65,10 @@ def main():
                     (days,),
                 )
                 deleted = cur.rowcount
+                deleted_unscored = prune_unscored(cur, unscored_days)
                 db.conn.commit()
-                logger.info("Pruned %s articles older than %s days", deleted, days)
+                logger.info("Pruned %s articles older than %s days, %s unscored older than %s days",
+                            deleted, days, deleted_unscored, unscored_days)
             except Exception:
                 db.conn.rollback()
                 logger.exception("Prune failed; rolled back")
@@ -61,8 +80,10 @@ def main():
             exec_id,
             "completed",
             articles_found=deleted,
-            summary_message=f"Deleted {deleted} articles older than {days} days",
-            extra_metrics={"retention_days": days, "articles_deleted": deleted},
+            summary_message=(f"Deleted {deleted} articles older than {days} days, "
+                             f"{deleted_unscored} unscored older than {unscored_days} days"),
+            extra_metrics={"retention_days": days, "articles_deleted": deleted,
+                           "unscored_retention_days": unscored_days, "unscored_deleted": deleted_unscored},
         )
     except Exception as e:
         finish_execution(
