@@ -12,6 +12,11 @@ those in later. Tickers found in the feed (query ticker, URL path, categories,
 "(NASDAQ: XYZ)" patterns) go into topics as candidate_ticker:<T> hints for it.
 Feeds that publish only titles are kept but tagged with topic "rss_title_only".
 
+Short descriptions (< 300 chars) of NEW articles are replaced by the first ~500
+chars of the article text, read with trafilatura (topic "summary_from_page").
+robots.txt is respected and sites answering 401/403 are skipped; at most
+--max-page-fetches pages per run.
+
 Where articles go: the Postgres table articles_unscored (waiting room), never
 `articles`. The scorer reads them from there and writes the scored version into
 `articles`, so `articles` (dashboard, views, archive_job) only holds scored rows.
@@ -42,11 +47,13 @@ import logging
 import os
 import random
 import re
+import threading
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
+from urllib.robotparser import RobotFileParser
 
 import requests
 from dotenv import load_dotenv
@@ -499,6 +506,179 @@ def print_report(articles, per_feed, new_by_feed):
               f"{avg:9}{sum(l == 0 for l in lens):7}")
 
 
+# ---------------------------------------------------------------- page text (trafilatura)
+
+ENRICH_BELOW = 300           # arricchisci solo articoli con descrizione del feed piu' corta di cosi'
+DEFAULT_PAGE_BUDGET = 300    # pagine scaricate per giro (0 = disattivato)
+PAGE_WORKERS = 6             # domini in parallelo
+PER_DOMAIN_DELAY = 1.0       # secondi tra due pagine dello stesso dominio
+ROBOTS_AGENT = "DollarPunkBot"
+
+
+class _Robots:
+    """robots.txt per dominio (cache in memoria per il giro), thread-safe."""
+
+    def __init__(self):
+        self._cache, self._lock = {}, threading.Lock()
+
+    def allowed(self, url):
+        parts = urlparse(url)
+        base = f"{parts.scheme}://{parts.netloc}"
+        with self._lock:
+            rp = self._cache.get(base)
+        if rp is None:
+            rp = RobotFileParser()
+            try:
+                resp = requests.get(base + "/robots.txt", headers=HEADERS, timeout=10)
+                if resp.status_code in (401, 403):
+                    rp.disallow_all = True
+                elif resp.status_code >= 400:
+                    rp.allow_all = True
+                else:
+                    rp.parse(resp.text.splitlines())
+            except Exception:
+                rp.allow_all = True
+            with self._lock:
+                self._cache[base] = rp
+        return rp.can_fetch(ROBOTS_AGENT, url)
+
+
+def page_lead(url):
+    """First ~500 chars of the article text, or None. Reads one page; honest UA."""
+    import trafilatura
+
+    resp = requests.get(url, headers=HEADERS, timeout=15)
+    if resp.status_code != 200 or "html" not in resp.headers.get("content-type", "html"):
+        return None, resp.status_code
+    text = trafilatura.extract(resp.text, url=url, favor_precision=True,
+                               include_comments=False, include_tables=False)
+    return (_truncate(_clean(text)) if text else None), resp.status_code
+
+
+def enrich_articles(articles, budget=DEFAULT_PAGE_BUDGET, workers=PAGE_WORKERS, delay=PER_DOMAIN_DELAY):
+    """Replace short feed descriptions with the start of the article text.
+
+    Polite: one page at a time per domain with a pause, parallel only across
+    domains; robots.txt respected; a domain answering 401/403/429 is skipped
+    for the rest of the run. Enriched articles get topic summary_from_page.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    stats = {"candidates": 0, "attempted": 0, "fetched": 0, "enriched": 0, "robots_blocked": 0,
+             "refused": 0, "failed": 0}
+    todo = [a for a in articles if len(a["summary"]) < ENRICH_BELOW
+            and not any(t["topic"] in ("summary_from_page", "page_unavailable") for t in a["topics"])]
+    stats["candidates"] = len(todo)
+    todo = todo[:budget] if budget > 0 else []
+    stats["attempted"] = len(todo)
+    if not todo:
+        return stats
+    by_domain = {}
+    for a in todo:
+        by_domain.setdefault(urlparse(a["url"]).netloc, []).append(a)
+    robots, lock = _Robots(), threading.Lock()
+
+    def add(key, n=1):
+        with lock:
+            stats[key] += n
+
+    def unavailable(a):  # permanent: never retried by the backfill
+        a["topics"].append({"topic": "page_unavailable", "relevance_score": "1.0"})
+        a["_changed"] = True
+
+    def work(items):
+        for i, a in enumerate(items):
+            if not robots.allowed(a["url"]):
+                add("robots_blocked")
+                unavailable(a)
+                continue
+            try:
+                lead, status = page_lead(a["url"])
+            except Exception:
+                add("failed")
+                continue
+            add("fetched")
+            if status in (401, 403, 429):
+                if status != 429:  # 429 = troppo presto: si riprova al prossimo giro
+                    unavailable(a)
+                add("refused", len(items) - i)  # stop this domain for this run
+                return
+            if lead and len(lead) > len(a["summary"]):
+                a["summary"] = lead
+                a["topics"] = [t for t in a["topics"] if t["topic"] != "rss_title_only"]
+                a["topics"].append({"topic": "summary_from_page", "relevance_score": "1.0"})
+                a["_changed"] = True
+                add("enriched")
+            else:
+                unavailable(a)
+            time.sleep(delay)
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        list(ex.map(work, by_domain.values()))
+    return stats
+
+
+def existing_urls(store, urls):
+    """URLs already stored (articles_unscored, and articles on Postgres)."""
+    if not urls:
+        return set()
+    if store.duck:
+        tables = {r[0] for r in store.execute("SHOW TABLES").fetchall()}
+        if "articles_unscored" not in tables:
+            return set()
+        return {r[0] for r in store.execute("SELECT url FROM articles_unscored").fetchall()} & set(urls)
+    found = set()
+    for table in ("articles_unscored", "articles"):
+        if store.execute("SELECT to_regclass(%s) IS NOT NULL", (table,)).fetchone()[0]:
+            found |= {r[0] for r in store.execute(f"SELECT url FROM {table} WHERE url = ANY(%s)", (list(urls),)).fetchall()}
+    return found
+
+
+BACKFILL_HOURS = 48
+
+
+def _backfill_rows(store, now, limit):
+    """Stored short articles of the last BACKFILL_HOURS never tried successfully or for good."""
+    if limit <= 0:
+        return []
+    since = now - timedelta(hours=BACKFILL_HOURS)
+    if store.duck:
+        tables = {r[0] for r in store.execute("SHOW TABLES").fetchall()}
+        if "articles_unscored" not in tables:
+            return []
+        sql = ("SELECT url, summary, topics::VARCHAR FROM articles_unscored WHERE length(summary) < %s "
+               "AND fetched_at >= %s AND topics::VARCHAR NOT LIKE '%%summary_from_page%%' "
+               "AND topics::VARCHAR NOT LIKE '%%page_unavailable%%' ORDER BY random() LIMIT %s")
+    else:
+        if not store.execute("SELECT to_regclass('articles_unscored') IS NOT NULL").fetchone()[0]:
+            return []
+        sql = ("SELECT url, summary, topics::text FROM articles_unscored WHERE length(summary) < %s "
+               "AND created_at >= %s AND topics::text NOT LIKE '%%summary_from_page%%' "
+               "AND topics::text NOT LIKE '%%page_unavailable%%' ORDER BY random() LIMIT %s")
+    rows = store.execute(sql, (ENRICH_BELOW, since, limit)).fetchall()
+    return [{"url": u, "summary": s or "", "topics": json.loads(t) if isinstance(t, str) else (t or [])}
+            for u, s, t in rows]
+
+
+def enrich_new(store, articles, budget, now):
+    """Enrich the articles about to be inserted, then retry recent stored ones with what's left."""
+    known = existing_urls(store, [a["url"] for a in articles])
+    stats = enrich_articles([a for a in articles if a["url"] not in known], budget)
+    left = max(budget - stats["attempted"], 0)
+    old = _backfill_rows(store, now, left)
+    back = enrich_articles(old, left) if old else {"enriched": 0, "attempted": 0}
+    changed = [a for a in old if a.get("_changed")]
+    store.executemany("UPDATE articles_unscored SET summary = %s, topics = %s WHERE url = %s",
+                      [(a["summary"], json.dumps(a["topics"]), a["url"]) for a in changed])
+    store.commit()
+    info = (f"testo pagine: {stats['enriched']} nuovi arricchiti su {stats['candidates']} con descrizione corta "
+            f"({stats['fetched']} scaricate, {stats['robots_blocked']} vietate da robots.txt, "
+            f"{stats['refused']} rifiutate/rimandate, {stats['failed']} errori) | recupero: "
+            f"{back['enriched']} arricchiti su {back['attempted']} ritentati")
+    logger.info("[pagine] %s", info)
+    return info
+
+
 # ---------------------------------------------------------------- main
 
 def collect(store, args, keys, now):
@@ -538,6 +718,8 @@ def main():
     parser.add_argument("--tickers", help="Force these Yahoo tickers (comma-separated) instead of the schedule")
     parser.add_argument("--max-ticker-requests", type=int, default=DEFAULT_TICKER_BUDGET,
                         help=f"Max Yahoo per-ticker requests per run (default {DEFAULT_TICKER_BUDGET})")
+    parser.add_argument("--max-page-fetches", type=int, default=DEFAULT_PAGE_BUDGET,
+                        help=f"Max article pages read with trafilatura per run (default {DEFAULT_PAGE_BUDGET}, 0 = off)")
     parser.add_argument("--dry-run", action="store_true", help="Use a local DuckDB file instead of Postgres")
     parser.add_argument("--local-db", default="output/rss_en_test.duckdb", help="DuckDB path for --dry-run")
     args = parser.parse_args()
@@ -554,8 +736,11 @@ def main():
         os.makedirs(os.path.dirname(args.local_db) or ".", exist_ok=True)
         con = duckdb.connect(args.local_db)
         try:
-            raw, per_feed, info = collect(Store(con, duck=True), args, keys, now)
-            result, new_by_feed = save_local(con, _dedup(raw), per_feed, now)
+            store = Store(con, duck=True)
+            raw, per_feed, info = collect(store, args, keys, now)
+            articles = _dedup(raw)
+            page_info = enrich_new(store, articles, args.max_page_fetches, now)
+            result, new_by_feed = save_local(con, articles, per_feed, now)
         finally:
             con.close()
         print_report(raw, per_feed, new_by_feed)
@@ -563,6 +748,7 @@ def main():
                     len(raw), result["total"], result["inserted"], result["skipped"], args.local_db)
         if info:
             logger.info("[yahoo] %s", info)
+        logger.info("[pagine] %s", page_info)
         return
 
     from job_logging import finish_execution, start_execution
@@ -577,8 +763,10 @@ def main():
             dsn = dsn.replace("postgres://", "postgresql://", 1)
         db = DatabaseManager(dsn=dsn) if dsn else DatabaseManager()
         with db:
-            raw, per_feed, info = collect(Store(db.conn), args, keys, now)
+            store = Store(db.conn)
+            raw, per_feed, info = collect(store, args, keys, now)
             articles = _dedup(raw)
+            page_info = enrich_new(store, articles, args.max_page_fetches, now)
             totals["found"] = len(articles)
             result, new_by_feed = save_unscored(db.conn, articles)
         totals["inserted"], totals["skipped"] = result["inserted"], result["skipped"]
@@ -586,7 +774,8 @@ def main():
         summary = (f"English news: {totals['found']} found, {totals['inserted']} inserted, "
                    f"{totals['skipped']} duplicates skipped"
                    + (f" | feed con errori: {feed_errors}" if feed_errors else "")
-                   + (f" | yahoo: {info}" if info else ""))
+                   + (f" | yahoo: {info}" if info else "")
+                   + f" | {page_info}")
         logger.info(summary)
         finish_execution(exec_id, "completed", articles_found=totals["found"],
                          articles_inserted=totals["inserted"], articles_skipped=totals["skipped"],

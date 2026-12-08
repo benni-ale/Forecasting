@@ -2541,6 +2541,7 @@ def job_executions_page():
 
 
 NEWS_LAB_MAX_TICKERS = 15  # keeps one request well under Heroku's 30 s router timeout
+NEWS_LAB_MAX_PAGES = 20    # article pages read with trafilatura per News Lab run
 
 
 def _news_lab_random_tickers(n, exclude_hours, only_with_data):
@@ -2589,7 +2590,7 @@ def news_lab():
             return default
 
     feed_choices = list(enc.DEFAULT_FEEDS)
-    form = {'tickers': 'AAPL, NVDA, CATO', 'feeds': [], 'yahoo': True, 'save': False,
+    form = {'tickers': 'AAPL, NVDA, CATO', 'feeds': [], 'yahoo': True, 'save': False, 'pages': True,
             'n_random': 10, 'exclude_hours': 24, 'only_with_data': True}
     result = None
 
@@ -2600,6 +2601,7 @@ def news_lab():
             'feeds': [k for k in request.form.getlist('feeds') if k in enc.DEFAULT_FEEDS],
             'yahoo': bool(request.form.get('yahoo')),
             'save': bool(request.form.get('save')),
+            'pages': bool(request.form.get('pages')),
             'n_random': _int('n_random', 10, 1, NEWS_LAB_MAX_TICKERS),
             'exclude_hours': _int('exclude_hours', 24, 0, 24 * 30),
             'only_with_data': bool(request.form.get('only_with_data')),
@@ -2634,6 +2636,7 @@ def news_lab():
 
         articles = enc._dedup(raw)
         articles.sort(key=lambda a: a['time_published'] or '', reverse=True)
+        page_stats = enc.enrich_articles(articles, budget=NEWS_LAB_MAX_PAGES) if form['pages'] else None
 
         feed_rows = []
         for key, s in per_feed.items():
@@ -2689,10 +2692,11 @@ def news_lab():
             a['when'] = f"{tp[0:4]}-{tp[4:6]}-{tp[6:8]} {tp[9:11]}:{tp[11:13]}" if tp else ''
             a['tickers'] = [t['topic'].split(':', 1)[1] for t in a['topics'] if t['topic'].startswith('candidate_ticker:')]
             a['title_only'] = any(t['topic'] == 'rss_title_only' for t in a['topics'])
+            a['from_page'] = any(t['topic'] == 'summary_from_page' for t in a['topics'])
 
         result = {
             'articles': articles, 'raw_count': len(raw), 'feed_rows': feed_rows,
-            'per_ticker': per_ticker, 'saved': saved, 'warnings': warnings,
+            'per_ticker': per_ticker, 'saved': saved, 'warnings': warnings, 'page_stats': page_stats,
         }
 
     return render_template('news_lab.html', form=form, feed_choices=feed_choices,
